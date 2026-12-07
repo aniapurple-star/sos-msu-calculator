@@ -6,8 +6,8 @@ st.set_page_config(page_title="Store Shelf Allocation", layout="centered")
 
 SHEET_ID = "1TguuCjmf7ApIqMRtmSjUMtz4nY1akxIndxlENwFyQrc"
 GSHEET_XLSX_URL = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/export?format=xlsx"
+FEET_TO_CM = 30.48
 
-# Category rules matching your Excel model
 CATEGORY_CONFIG = {
     "Noodles": {
         "suffix": "ND",
@@ -93,9 +93,9 @@ def calculate_outlet_requirements(
         if sku_ht > 0 and shelf_height_cm >= sku_ht and max_vertical_stack > 0:
             allowed_stack = min(int(max_vertical_stack), math.floor(shelf_height_cm / sku_ht))
         else:
-            allowed_stack = 0
+            allowed_stack = 1 if (curr_facing > 0 and sku_len > 0) else 0
 
-        pieces_per_facing = allowed_stack * depth_val
+        pieces_per_facing = max(1, allowed_stack * depth_val) if allowed_stack > 0 else 0
 
         rows_data.append({
             "MSKU Code": msku,
@@ -108,10 +108,10 @@ def calculate_outlet_requirements(
         })
 
     df = pd.DataFrame(rows_data)
-    if df.empty or total_frontage <= 0:
+    if df.empty or total_frontage <= 0 or target_cap <= 0:
         return pd.DataFrame(columns=["MSKU Code", "Required Front Facings", "Pieces per Facing", "Required MSU Pieces"])
 
-    # 1. First-Come-First-Serve Minimum Frontage within Target SOS cap
+    # 1. Minimum Frontage within Target SOS cap
     cum_min = 0.0
     for idx, r in df.iterrows():
         if r["_facing"] > 0 and r["_len"] > 0 and r["_stack"] > 0:
@@ -120,7 +120,7 @@ def calculate_outlet_requirements(
                 df.at[idx, "_min_frontage"] = needed
                 cum_min += needed
 
-    # 2. Rounds 1 to 8 (+Current Facing per round while within Target SOS cap)
+    # 2. Rounds 1 to 8 while within Target SOS cap
     cum_total = cum_min
     for _ in range(1, 9):
         for idx, r in df.iterrows():
@@ -136,12 +136,9 @@ def calculate_outlet_requirements(
     )
     df["Required MSU Pieces"] = df["Required Front Facings"] * df["Pieces per Facing"]
 
-    # Keep only SKUs that received allocation, matching the salesman view
-    out = df[df["Required Front Facings"] > 0][
+    return df[df["Required Front Facings"] > 0][
         ["MSKU Code", "Required Front Facings", "Pieces per Facing", "Required MSU Pieces"]
     ].reset_index(drop=True)
-
-    return out
 
 
 # --- Salesman UI ---
@@ -157,7 +154,6 @@ col_ds = get_col(customer_df, ["DS"])
 col_beat = get_col(customer_df, ["Beat"])
 col_outlet = get_col(customer_df, ["Customer Name"])
 
-# Stacked dropdowns (exact order from your screenshot)
 ds_options = sorted(customer_df[col_ds].dropna().astype(str).str.strip().unique().tolist())
 selected_ds = st.selectbox("Select DS Name", ds_options)
 
@@ -192,9 +188,12 @@ else:
     col_sos = get_col(customer_df, ["SX SOS %", "SOS SX %"])
 
 shelf_rows = float(pd.to_numeric(outlet_row.get(col_rows, 0), errors="coerce") or 0) if col_rows else 0.0
-shelf_length = float(pd.to_numeric(outlet_row.get(col_len, 0), errors="coerce") or 0) if col_len else 0.0
-shelf_height = float(pd.to_numeric(outlet_row.get(col_ht, 0), errors="coerce") or 0) if col_ht else 0.0
+shelf_length_ft = float(pd.to_numeric(outlet_row.get(col_len, 0), errors="coerce") or 0) if col_len else 0.0
+shelf_height_ft = float(pd.to_numeric(outlet_row.get(col_ht, 0), errors="coerce") or 0) if col_ht else 0.0
 target_sos = parse_sos_target(outlet_row.get(col_sos, None) if col_sos else None, fallback=cfg["default_sos"])
+
+shelf_length_cm = shelf_length_ft * FEET_TO_CM
+shelf_height_cm = shelf_height_ft * FEET_TO_CM
 
 col_sku_cat = get_col(sku_df, ["Category"])
 match_set = {m.lower() for m in cfg["sku_match"]}
@@ -203,8 +202,8 @@ cat_skus = sku_df[sku_df[col_sku_cat].astype(str).str.strip().str.lower().isin(m
 result_table = calculate_outlet_requirements(
     skus=cat_skus,
     shelf_rows=shelf_rows,
-    shelf_length_cm=shelf_length,
-    shelf_height_cm=shelf_height,
+    shelf_length_cm=shelf_length_cm,
+    shelf_height_cm=shelf_height_cm,
     target_sos=target_sos,
     max_vertical_stack=cfg["max_vertical_stack"],
 )
